@@ -1,5 +1,5 @@
 
-name: Node.js Docker EC2 Deployment
+name: Advanced Node.js CI/CD Pipeline
 
 on:
   push:
@@ -7,13 +7,97 @@ on:
       - main
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build-and-deploy:
+
+  quality-checks:
+    name: Quality Checks and Unit Tests
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Run Automated Tests
+        run: npm test
+
+
+  build-image:
+    name: Build Multi-Stage Docker Image
+    runs-on: ubuntu-latest
+    needs: quality-checks
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Get Application Version
+        id: version
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build Production Docker Image
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          docker build \
+            -t "$DOCKERHUB_USERNAME/node1:${{ steps.version.outputs.version }}" \
+            -t "$DOCKERHUB_USERNAME/node1:${{ github.sha }}" \
+            -t "$DOCKERHUB_USERNAME/node1:latest" \
+            .
+
+      - name: Save Docker Image
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+        run: |
+          docker save \
+            "$DOCKERHUB_USERNAME/node1:${{ steps.version.outputs.version }}" \
+            "$DOCKERHUB_USERNAME/node1:${{ github.sha }}" \
+            "$DOCKERHUB_USERNAME/node1:latest" \
+            -o node1-image.tar
+
+      - name: Upload Docker Image Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: node1-docker-image
+          path: node1-image.tar
+          retention-days: 1
+
+
+  publish-dockerhub:
+    name: Publish to Docker Hub
+    runs-on: ubuntu-latest
+    needs: build-image
+
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+
+    steps:
+      - name: Download Docker Image Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: node1-docker-image
+
+      - name: Load Docker Image
+        run: docker load -i node1-image.tar
 
       - name: Login to Docker Hub
         uses: docker/login-action@v3
@@ -21,13 +105,19 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Build and Push Docker Image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: ramsomvanshi/node1:latest
+      - name: Push Version, SHA and Latest Tags
+        run: |
+          docker push "$DOCKERHUB_USERNAME/node1:${{ needs.build-image.outputs.version }}"
+          docker push "$DOCKERHUB_USERNAME/node1:${{ github.sha }}"
+          docker push "$DOCKERHUB_USERNAME/node1:latest"
 
+
+  deploy-ec2:
+    name: Deploy to AWS EC2
+    runs-on: ubuntu-latest
+    needs: [build-image, publish-dockerhub]
+
+    steps:
       - name: Setup SSH
         uses: webfactory/ssh-agent@v0.9.0
         with:
@@ -38,19 +128,28 @@ jobs:
           mkdir -p ~/.ssh
           ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
 
-      - name: Deploy on EC2
+      - name: Deploy and Verify Application
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/node1:${{ github.sha }}
         run: |
-          ssh "$EC2_USER@$EC2_HOST" ' 
+          ssh "$EC2_USER@$EC2_HOST" "bash -s -- '$IMAGE'" <<'REMOTE'
+            set -e
+
+            IMAGE="$1"
+
             if ! command -v docker >/dev/null 2>&1; then
-              sudo yum install docker -y
+              if command -v dnf >/dev/null 2>&1; then
+                sudo dnf install -y docker
+              else
+                sudo yum install -y docker
+              fi
             fi
 
             sudo systemctl enable --now docker
 
-            sudo docker pull ramsomvanshi/node1:latest
+            sudo docker pull "$IMAGE"
 
             sudo docker stop node1 || true
             sudo docker rm node1 || true
@@ -59,5 +158,25 @@ jobs:
               --name node1 \
               --restart unless-stopped \
               -p 3000:3000 \
-              ramsomvanshi/node1:latest
-          '
+              "$IMAGE"
+
+            echo "Checking application health..."
+
+            for i in {1..30}; do
+              if sudo docker exec node1 node -e "
+                fetch('http://127.0.0.1:3000/health')
+                  .then(r => process.exit(r.ok ? 0 : 1))
+                  .catch(() => process.exit(1))
+              "; then
+                echo "Application health check passed!"
+                exit 0
+              fi
+
+              echo "Waiting for application... attempt $i"
+              sleep 2
+            done
+
+            echo "Health check failed!"
+            sudo docker logs node1
+            exit 1
+          REMOTE
