@@ -1,6 +1,6 @@
 
 # ==================================
-# Stage 1: Testing
+# STAGE 1 - TESTING
 # ==================================
 FROM node:24-alpine AS testing
 
@@ -21,7 +21,7 @@ RUN npm test
 
 
 # ==================================
-# Stage 2: Production
+# STAGE 2 - PRODUCTION
 # ==================================
 FROM node:24-alpine AS production
 
@@ -33,10 +33,17 @@ ENV NODE_ENV=production
 
 COPY package*.json ./
 
-RUN npm ci --omit=dev
+# Install only production dependencies
+# Remove npm after installation to eliminate
+# vulnerable npm bundled packages from runtime image
+RUN npm ci --omit=dev \
+    && npm cache clean --force \
+    && rm -rf /usr/local/lib/node_modules/npm \
+    && rm -f /usr/local/bin/npm /usr/local/bin/npx \
+    && test ! -e /usr/local/lib/node_modules/npm
 
 COPY --from=testing /app/index.js ./index.js
 
 EXPOSE 3000
 
-CMD ["npm", "start"]
+CMD ["node", "index.js"]

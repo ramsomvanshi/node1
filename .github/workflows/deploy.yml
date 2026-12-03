@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+
   workflow_dispatch:
 
 permissions:
@@ -92,7 +93,7 @@ jobs:
 
       - name: Build Docker Image
         run: |
-          docker build --pull \
+          docker build --pull --no-cache \
             -t ${{ secrets.DOCKERHUB_USERNAME }}/node1:${{ github.sha }} \
             .
 
@@ -132,6 +133,11 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
 
       - name: Download Docker Image
         uses: actions/download-artifact@v4
@@ -184,7 +190,7 @@ jobs:
       - name: Add EC2 to Known Hosts
         run: |
           mkdir -p ~/.ssh
-          ssh-keyscan -H ${{ secrets.EC2_HOST }} >> ~/.ssh/known_hosts
+          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
 
       - name: Deploy Application on EC2
         env:
@@ -203,14 +209,17 @@ jobs:
             if ! command -v docker >/dev/null 2>&1; then
               if command -v dnf >/dev/null 2>&1; then
                 sudo dnf install -y docker
-              else
+              elif command -v yum >/dev/null 2>&1; then
                 sudo yum install -y docker
+              else
+                echo "Supported package manager not found"
+                exit 1
               fi
             fi
 
             sudo systemctl enable --now docker
 
-            echo "Pulling latest Docker image..."
+            echo "Pulling Docker image..."
             sudo docker pull "$IMAGE"
 
             echo "Removing old container..."
