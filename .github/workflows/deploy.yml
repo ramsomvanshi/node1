@@ -1,5 +1,5 @@
 
-name: Advanced Node.js CI/CD Pipeline
+name: Advanced Node.js 5-Stage CI/CD Pipeline
 
 on:
   push:
@@ -10,13 +10,16 @@ on:
 permissions:
   contents: read
 
+env:
+  DOCKER_IMAGE: node1
+
 jobs:
 
-  # ==================================
-  # 1. QUALITY CHECKS
-  # ==================================
+  # ==========================================
+  # STAGE 1 - CODE QUALITY AND TESTING
+  # ==========================================
   quality-checks:
-    name: Quality Checks and Unit Tests
+    name: "Stage 1 - Quality and Testing"
     runs-on: ubuntu-latest
 
     steps:
@@ -32,42 +35,65 @@ jobs:
       - name: Install Dependencies
         run: npm ci
 
-      - name: Run ESLint
+      - name: ESLint Check
         run: npm run lint
 
-      - name: Run Automated Tests
+      - name: Run Unit Tests
         run: npm test
 
 
-  # ==================================
-  # 2. BUILD AND SCAN DOCKER IMAGE
-  # ==================================
-  build-image:
-    name: Build and Scan Docker Image
+  # ==========================================
+  # STAGE 2 - SECURITY SCANNING
+  # ==========================================
+  security-scan:
+    name: "Stage 2 - Security Scanning"
     runs-on: ubuntu-latest
     needs: quality-checks
-
-    outputs:
-      version: ${{ steps.version.outputs.version }}
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Get Application Version
-        id: version
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
 
-      - name: Build Production Docker Image
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      - name: Install Dependencies
+        run: npm ci
+
+      - name: NPM Security Audit
+        run: npm audit --audit-level=high
+
+      - name: Trivy Filesystem Security Scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          vuln-type: library
+          severity: CRITICAL,HIGH
+
+
+  # ==========================================
+  # STAGE 3 - DOCKER BUILD AND IMAGE SCAN
+  # ==========================================
+  build-and-scan:
+    name: "Stage 3 - Docker Build and Scan"
+    runs-on: ubuntu-latest
+    needs: [quality-checks, security-scan]
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Build Docker Image
         run: |
-          docker build \
-            -t "$DOCKERHUB_USERNAME/node1:${{ steps.version.outputs.version }}" \
-            -t "$DOCKERHUB_USERNAME/node1:${{ github.sha }}" \
-            -t "$DOCKERHUB_USERNAME/node1:latest" \
+          docker build --pull \
+            -t ${{ secrets.DOCKERHUB_USERNAME }}/node1:${{ github.sha }} \
             .
 
       - name: Trivy Docker Image Security Scan
@@ -82,13 +108,9 @@ jobs:
           severity: CRITICAL,HIGH
 
       - name: Save Docker Image
-        env:
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
         run: |
           docker save \
-            "$DOCKERHUB_USERNAME/node1:${{ steps.version.outputs.version }}" \
-            "$DOCKERHUB_USERNAME/node1:${{ github.sha }}" \
-            "$DOCKERHUB_USERNAME/node1:latest" \
+            ${{ secrets.DOCKERHUB_USERNAME }}/node1:${{ github.sha }} \
             -o node1-image.tar
 
       - name: Upload Docker Image Artifact
@@ -99,19 +121,19 @@ jobs:
           retention-days: 1
 
 
-  # ==================================
-  # 3. PUBLISH TO DOCKER HUB
-  # ==================================
+  # ==========================================
+  # STAGE 4 - PUBLISH TO DOCKER HUB
+  # ==========================================
   publish-dockerhub:
-    name: Publish to Docker Hub
+    name: "Stage 4 - Docker Hub Publish"
     runs-on: ubuntu-latest
-    needs: build-image
-
-    env:
-      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    needs: build-and-scan
 
     steps:
-      - name: Download Docker Image Artifact
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Download Docker Image
         uses: actions/download-artifact@v4
         with:
           name: node1-docker-image
@@ -119,29 +141,42 @@ jobs:
       - name: Load Docker Image
         run: docker load -i node1-image.tar
 
-      - name: Login to Docker Hub
+      - name: Docker Hub Login
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Push Version, SHA and Latest Tags
+      - name: Create Version Tag
         run: |
-          docker push "$DOCKERHUB_USERNAME/node1:${{ needs.build-image.outputs.version }}"
-          docker push "$DOCKERHUB_USERNAME/node1:${{ github.sha }}"
-          docker push "$DOCKERHUB_USERNAME/node1:latest"
+          VERSION=$(node -p "require('./package.json').version")
+          echo "VERSION=$VERSION" >> $GITHUB_ENV
+
+          docker tag \
+            ${{ secrets.DOCKERHUB_USERNAME }}/node1:${{ github.sha }} \
+            ${{ secrets.DOCKERHUB_USERNAME }}/node1:$VERSION
+
+          docker tag \
+            ${{ secrets.DOCKERHUB_USERNAME }}/node1:${{ github.sha }} \
+            ${{ secrets.DOCKERHUB_USERNAME }}/node1:latest
+
+      - name: Push Docker Images
+        run: |
+          docker push ${{ secrets.DOCKERHUB_USERNAME }}/node1:${{ github.sha }}
+          docker push ${{ secrets.DOCKERHUB_USERNAME }}/node1:$VERSION
+          docker push ${{ secrets.DOCKERHUB_USERNAME }}/node1:latest
 
 
-  # ==================================
-  # 4. DEPLOY TO AWS EC2
-  # ==================================
+  # ==========================================
+  # STAGE 5 - AWS EC2 DEPLOYMENT
+  # ==========================================
   deploy-ec2:
-    name: Deploy to AWS EC2
+    name: "Stage 5 - AWS EC2 Deployment"
     runs-on: ubuntu-latest
-    needs: [build-image, publish-dockerhub]
+    needs: publish-dockerhub
 
     steps:
-      - name: Setup SSH
+      - name: Setup SSH Agent
         uses: webfactory/ssh-agent@v0.9.0
         with:
           ssh-private-key: ${{ secrets.EC2_SSH_KEY }}
@@ -149,18 +184,21 @@ jobs:
       - name: Add EC2 to Known Hosts
         run: |
           mkdir -p ~/.ssh
-          ssh-keyscan -H "${{ secrets.EC2_HOST }}" >> ~/.ssh/known_hosts
+          ssh-keyscan -H ${{ secrets.EC2_HOST }} >> ~/.ssh/known_hosts
 
-      - name: Deploy and Verify Application
+      - name: Deploy Application on EC2
         env:
           EC2_HOST: ${{ secrets.EC2_HOST }}
           EC2_USER: ${{ secrets.EC2_USER }}
-          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/node1:${{ github.sha }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          IMAGE_TAG: ${{ github.sha }}
         run: |
-          ssh "$EC2_USER@$EC2_HOST" "bash -s -- '$IMAGE'" <<'REMOTE'
+          IMAGE="$DOCKERHUB_USERNAME/node1:$IMAGE_TAG"
+
+          ssh "$EC2_USER@$EC2_HOST" "IMAGE='$IMAGE' bash -s" <<'REMOTE'
             set -e
 
-            IMAGE="$1"
+            echo "Checking Docker installation..."
 
             if ! command -v docker >/dev/null 2>&1; then
               if command -v dnf >/dev/null 2>&1; then
@@ -172,11 +210,13 @@ jobs:
 
             sudo systemctl enable --now docker
 
+            echo "Pulling latest Docker image..."
             sudo docker pull "$IMAGE"
 
-            sudo docker stop node1 || true
-            sudo docker rm node1 || true
+            echo "Removing old container..."
+            sudo docker rm -f node1 || true
 
+            echo "Starting new container..."
             sudo docker run -d \
               --name node1 \
               --restart unless-stopped \
@@ -185,21 +225,18 @@ jobs:
 
             echo "Checking application health..."
 
-            for i in {1..30}; do
-              if sudo docker exec node1 node -e "
-                fetch('http://127.0.0.1:3000/health')
-                  .then(r => process.exit(r.ok ? 0 : 1))
-                  .catch(() => process.exit(1))
-              "; then
-                echo "Application health check passed!"
+            for i in $(seq 1 30); do
+              if sudo docker exec node1 node -e \
+                'fetch("http://127.0.0.1:3000/health").then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))'
+              then
+                echo "Deployment successful!"
                 exit 0
               fi
 
-              echo "Waiting for application... attempt $i"
               sleep 2
             done
 
             echo "Health check failed!"
-            sudo docker logs node1
+            sudo docker logs --tail 100 node1
             exit 1
           REMOTE
