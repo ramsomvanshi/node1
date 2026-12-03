@@ -4,6 +4,8 @@
 # ==================================
 FROM node:24-alpine AS testing
 
+RUN apk update && apk upgrade --no-cache
+
 WORKDIR /app
 
 COPY package*.json ./
@@ -22,6 +24,8 @@ RUN npm test
 # Stage 2: Production
 # ==================================
 FROM node:24-alpine AS production
+
+RUN apk update && apk upgrade --no-cache
 
 WORKDIR /app
 
